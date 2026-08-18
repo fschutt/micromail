@@ -1,10 +1,9 @@
 //! TLS implementation and certificate handling
 
 use std::sync::Arc;
-use rustls::{ClientConnection, StreamOwned};
 
 /// Certificate verification that accepts all certificates.
-/// 
+///
 /// SECURITY WARNING: This disables certificate validation and should only be
 /// used in controlled environments or for testing.
 #[derive(Debug, Copy, Clone)]

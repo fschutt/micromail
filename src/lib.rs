@@ -8,6 +8,7 @@ mod dns;
 mod error;
 mod io;
 mod mail;
+#[cfg(feature = "tls")]
 mod tls;
 mod utils;
 
@@ -22,7 +23,7 @@ pub use error::Error;
 pub use mail::{Mail, Mailer};
 
 #[cfg(feature = "tokio-runtime")]
-pub use async_mail::{AsyncMailer, AsyncMailSender};
+pub use async_mail::{AsyncMailSender, AsyncMailer};
 
 pub use connection::Connected;
 pub use dns::MxRecord;
@@ -32,12 +33,8 @@ pub use mail::Signer; // This was in the original issue's lib.rs
 
 // Corrected exports from signing module as per issue description
 #[cfg(feature = "signing")]
-pub use signing::{generate_rsa_key_pem, format_dkim_dns_record};
+pub use signing::{format_dkim_dns_record, generate_rsa_key_pem};
 // generate_rsa_key and get_public_key_der are not exported here based on issue's final lib.rs
 
 #[cfg(feature = "c-api")]
 pub mod c_api;
-#[cfg(feature = "python-api")]
-pub mod python_api;
-#[cfg(feature = "nodejs-api")]
-pub mod nodejs_api;
