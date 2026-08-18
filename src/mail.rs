@@ -122,6 +122,7 @@ impl Mailer {
     pub fn clear_log(&mut self) { self.log.clear(); }
     pub fn send_sync(&mut self, mut mail: Mail) -> Result<(), Error> {
         self.clear_log();
+        #[cfg(feature = "signing")]
         if self.config.dkim_config.is_some() {
             mail.sign_with_dkim(&self.config)?;
         }
@@ -142,6 +143,7 @@ impl Mailer {
             self.authenticate(&mut connection, &auth_config.username, &auth_config.password)?;
         }
         let formatted_mail_for_sending = mail.format(&self.config);
+        #[cfg(feature = "signing")]
         if self.config.test_mode && self.config.dkim_config.is_some() {
              self.log.push(format!("BEGIN_SIGNED_MAIL_FOR_TEST_MODE\r\n{}\r\nEND_SIGNED_MAIL_FOR_TEST_MODE", formatted_mail_for_sending));
         }
@@ -187,7 +189,10 @@ impl Mailer {
         let resp_data_cmd = io::secure_read(connection)?;
         self.log.push(format!("{:?}", resp_data_cmd));
         if resp_data_cmd.code != 354 { return Err(Error::SmtpError{ code: resp_data_cmd.code, message: format!("DATA command failed: {}", resp_data_cmd.message) }); }
+        #[cfg(feature = "signing")]
         let already_logged_signed_mail = self.config.test_mode && self.config.dkim_config.is_some() && self.log.last().map_or(false, |l| l.starts_with("BEGIN_SIGNED_MAIL_FOR_TEST_MODE"));
+        #[cfg(not(feature = "signing"))]
+        let already_logged_signed_mail = false;
         if !already_logged_signed_mail {
             for l in mail_content.lines() { self.log.push(utils::sanitize_string_lite(l)); }
         }
