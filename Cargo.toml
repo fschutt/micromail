@@ -11,7 +11,10 @@ readme = "README.md"
 autoexamples = false
 
 [dependencies]
-rustls = "0.23.27"
+# Optional: STARTTLS upgrades. OFF for wasm builds — rustls' default
+# aws-lc-sys C build does not compile for wasm targets, and a WASM Edge
+# runtime brings its own transport security anyway.
+rustls = { version = "0.23.27", optional = true }
 thiserror = "1.0"
 tokio = { version = "1.45.0", features = ["full"], optional = true }
 async-trait = { version = "0.1.88", optional = true }
@@ -23,23 +26,26 @@ chrono = { version = "0.4.41", features = ["serde"] }
 rand = { version = "0.8.5" }
 futures = { version = "0.3", optional = true }
 microdns = "0.1.0"
-pyo3 = { version = "0.20.0", features = ["extension-module"], optional = true }
-pyo3-asyncio = { version = "0.20.0", features = ["tokio"], optional = true }
-neon = { version = "1.0.0", default-features = false, features = ["napi-6"], optional = true }
 
 mail-auth = { version = "0.7.1", features = ["rust-crypto"], optional = true }
 # rsa dependency with corrected features based on user feedback and typical usage
-rsa = { version = "0.9.6", default-features = false, features = ["pem", "pkcs1", "pkcs8"], optional = true }
+# "pkcs1"/"pkcs8" are rsa DEPENDENCIES, not features — declaring them as
+# features makes every fresh resolution fail ("rsa does not have that
+# feature"); the pkcs1/pkcs8 trait impls are unconditional, only PEM
+# encoding is feature-gated.
+rsa = { version = "0.9.6", features = ["pem"], optional = true }
 rand_core = { version = "0.6.4", features = ["std"], optional = true }
 
 [features]
-default = ["tokio-runtime", "signing"]
+# Plain SMTP mail sending needs NO crypto — "signing" (DKIM: mail-auth +
+# rsa) is opt-in, so the default build and every default consumer (e.g. a
+# crash reporter) stays free of the RSA dependency tree.
+default = ["tokio-runtime", "tls"]
 tokio-runtime = ["tokio", "async-trait", "futures"]
+tls = ["dep:rustls"]
 signing = ["dep:mail-auth", "dep:rsa", "dep:rand_core"]
 serialize = ["serde", "chrono/serde"]
 c-api = []
-python-api = ["pyo3", "pyo3-asyncio", "tokio-runtime", "serialize"]
-nodejs-api = ["neon", "serialize"]
 
 [dev-dependencies]
 tokio-test = "0.4.3"
@@ -72,5 +78,3 @@ required-features = ["signing"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-[workspace]
-members = ["c-bindings", "python-bindings", "js-bindings"]
