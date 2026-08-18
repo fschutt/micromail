@@ -30,15 +30,29 @@ pub fn get_mx_records(domain: &str, config: &Config) -> Vec<MxRecord> {
         }];
     }
 
+    // An IP-literal recipient domain ("user@127.0.0.1") has no MX by
+    // definition — deliver to the literal directly.
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        return vec![MxRecord {
+            priority: 10,
+            server: domain.to_string(),
+        }];
+    }
+
     match microdns::lookup_mx_records(domain) {
-        Ok(records) => records
+        Ok(records) if !records.is_empty() => records
             .into_iter()
             .map(|r| MxRecord {
                 priority: r.priority,
                 server: r.server,
             })
             .collect(),
-        Err(_) => Vec::new(),
+        // RFC 5321 §5.1: no MX records means the domain itself is the
+        // implicit mail exchanger.
+        _ => vec![MxRecord {
+            priority: 10,
+            server: domain.to_string(),
+        }],
     }
 }
 
@@ -60,6 +74,18 @@ pub fn lookup_host(domain: &str) -> Option<String> {
     // First check if it's already a socket address
     if let Ok(addr) = domain.parse::<SocketAddr>() {
         return Some(addr.to_string());
+    }
+
+    // A bare IP literal ("127.0.0.1", "::1") needs no resolver.
+    if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+
+    // "localhost" is special-cased: microdns queries real DNS and never
+    // consults /etc/hosts, so the loopback name would otherwise fail —
+    // and it is exactly what test sinks use.
+    if domain.eq_ignore_ascii_case("localhost") {
+        return Some("127.0.0.1".to_string());
     }
 
     // Try to resolve using microdns
