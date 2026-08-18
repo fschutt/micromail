@@ -1,6 +1,6 @@
 //! DNS-related functionality
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 /// MX record representing a mail exchange server
 #[derive(Debug, Clone, PartialEq)]
@@ -58,13 +58,10 @@ pub fn get_mx_records(domain: &str, config: &Config) -> Vec<MxRecord> {
 
 /// Logs MX records for debugging purposes
 pub fn log_mx_records(mxrecords: &[MxRecord], log: &mut Vec<String>) {
-    log.push(format!("OK got DNS MX records:"));
+    log.push("OK got DNS MX records:".to_string());
     log.push(String::new());
     for mxr in mxrecords.iter() {
-        log.push(format!(
-            "    {} = priority {}",
-            mxr.server, mxr.priority
-        ));
+        log.push(format!("    {} = priority {}", mxr.server, mxr.priority));
     }
     log.push(String::new());
 }

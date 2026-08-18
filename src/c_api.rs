@@ -1,5 +1,9 @@
 //! C API bindings for the micromail crate
 
+// C-ABI surface: every function documents its pointer contract and is
+// called from C, where Rust's `unsafe` marker is invisible. Marking all
+// 26 exports `unsafe fn` would change nothing for the only callers.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::ptr;
@@ -7,7 +11,7 @@ use std::ptr;
 use crate::{Config, Error, Mail, Mailer};
 
 thread_local! {
-    static LAST_ERROR_MESSAGE: RefCell<Option<CString>> = RefCell::new(None);
+    static LAST_ERROR_MESSAGE: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
 fn update_last_error(err: &Error) {
@@ -371,7 +375,8 @@ pub extern "C" fn micromail_mail_add_header(
             }
         };
 
-        mail.headers.insert(name_str.to_string(), value_str.to_string());
+        mail.headers
+            .insert(name_str.to_string(), value_str.to_string());
     }
 
     0
@@ -433,7 +438,10 @@ pub extern "C" fn micromail_mailer_get_log(mailer: MailerPtr) -> *mut c_char {
         match CString::new(log) {
             Ok(s) => s.into_raw(),
             Err(e) => {
-                update_last_error(&Error::Other(format!("Failed to create CString for log: {}",e)));
+                update_last_error(&Error::Other(format!(
+                    "Failed to create CString for log: {}",
+                    e
+                )));
                 ptr::null_mut()
             }
         }
