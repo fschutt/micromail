@@ -1,5 +1,5 @@
-//! DKIM signing utilities using mail-auth crate (version 0.7.1)
-// Not used in this file anymore, but kept for context
+//! DKIM key helpers: generate an RSA key, and the DNS TXT record that publishes its public
+//! half. Signing itself is `crate::dkim` (mini-mail-auth).
 #[cfg(feature = "signing")]
 use rsa::rand_core::OsRng;
 #[cfg(feature = "signing")]
@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 
 /// Generate a new RSA key pair and return the PEM-encoded private key string.
-/// This PEM is suitable for `mail_auth::common::crypto::RsaKey::<Sha256>::from_pkcs1_pem()`.
+/// This PEM is what `Config::dkim_rsa_key` and `DkimConfig::from_pem` take.
 #[cfg(feature = "signing")]
 pub fn generate_rsa_key_pem() -> Result<String, String> {
     let mut rng = OsRng;

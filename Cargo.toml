@@ -1,20 +1,25 @@
 [package]
 name = "micromail"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "A minimal mail sending library that works on WASM Edge"
+description = "A small SMTP client: MIME builder, DKIM signing, direct-to-MX or relay delivery with verified STARTTLS"
 repository = "https://github.com/fschutt/micromail"
 license = "MIT OR Apache-2.0"
-keywords = ["email", "mail", "smtp", "wasm"]
-categories = ["email", "wasm"]
+keywords = ["email", "mail", "smtp", "dkim", "mime"]
+categories = ["email"]
 readme = "README.md"
 autoexamples = false
 
 [dependencies]
-# Optional: STARTTLS upgrades. OFF for wasm builds — rustls' default
-# aws-lc-sys C build does not compile for wasm targets, and a WASM Edge
-# runtime brings its own transport security anyway.
-rustls = { version = "0.23.27", optional = true }
+# Optional: STARTTLS upgrades. OFF for wasm builds. rustls WITHOUT its default
+# features: the crypto provider comes from `tls-rustcrypto` (pure Rust),
+# `tls-aws-lc` (the old default), or the caller (Config::tls_config, or an
+# installed process-default provider), so a pure-Rust consumer never builds
+# aws-lc-sys.
+rustls = { version = "0.23.27", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+# The Mozilla roots STARTTLS verifies MX and relay certificates against.
+webpki-roots = { version = "1.0", optional = true }
 thiserror = "1.0"
 tokio = { version = "1.45.0", features = ["full"], optional = true }
 async-trait = { version = "0.1.88", optional = true }
@@ -27,8 +32,10 @@ rand = { version = "0.8.5" }
 futures = { version = "0.3", optional = true }
 microdns = "0.1.0"
 
-mail-auth = { version = "0.7.1", features = ["rust-crypto"], optional = true }
-# rsa dependency with corrected features based on user feedback and typical usage
+# DKIM signing (rsa-sha256, relaxed/relaxed): the minimal signer (rsa, sha2,
+# base64 and nothing else).
+mini-mail-auth = { version = "0.1.0", optional = true }
+# PKCS#8 -> PKCS#1 key conversion for DKIM, and the key helpers of `signing`.
 # "pkcs1"/"pkcs8" are rsa DEPENDENCIES, not features — declaring them as
 # features makes every fresh resolution fail ("rsa does not have that
 # feature"); the pkcs1/pkcs8 trait impls are unconditional, only PEM
@@ -37,13 +44,20 @@ rsa = { version = "0.9.6", features = ["pem"], optional = true }
 rand_core = { version = "0.6.4", features = ["std"], optional = true }
 
 [features]
-# Plain SMTP mail sending needs NO crypto — "signing" (DKIM: mail-auth +
-# rsa) is opt-in, so the default build and every default consumer (e.g. a
-# crash reporter) stays free of the RSA dependency tree.
-default = ["tokio-runtime", "tls"]
+# Plain SMTP mail sending needs NO RSA — "dkim" (mini-mail-auth + rsa) is
+# opt-in, so the default build and every default consumer (e.g. a crash
+# reporter) stays free of the RSA dependency tree.
+default = ["tokio-runtime", "tls-aws-lc"]
 tokio-runtime = ["tokio", "async-trait", "futures"]
-tls = ["dep:rustls"]
-signing = ["dep:mail-auth", "dep:rsa", "dep:rand_core"]
+# STARTTLS with verified certificates (Mozilla roots). No crypto provider of
+# its own: pair it with tls-rustcrypto or tls-aws-lc, or pass a
+# rustls::ClientConfig (Config::tls_config).
+tls = ["dep:rustls", "dep:webpki-roots"]
+tls-rustcrypto = ["tls", "dep:rustls-rustcrypto"]
+tls-aws-lc = ["tls", "rustls/aws_lc_rs"]
+dkim = ["dep:mini-mail-auth", "dep:rsa"]
+# dkim plus RSA key generation and the DNS TXT record helper.
+signing = ["dkim", "dep:rand_core"]
 serialize = ["serde", "chrono/serde"]
 c-api = []
 
@@ -77,4 +91,3 @@ required-features = ["signing"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
-

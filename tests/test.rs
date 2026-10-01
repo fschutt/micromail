@@ -7,7 +7,10 @@ fn test_config_new() {
     let config = Config::new("example.com");
     assert_eq!(config.domain, "example.com");
     assert!(config.use_tls);
-    assert_eq!(config.ports, vec![25, 587, 465, 2525]);
+    assert!(!config.require_tls);
+    // Mail exchangers listen on 25 only; submission ports belong to a relay.
+    assert_eq!(config.ports, vec![25]);
+    assert!(config.relay.is_none());
     assert!(config.auth.is_none());
 }
 

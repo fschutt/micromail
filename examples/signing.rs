@@ -1,4 +1,4 @@
-//! Example of signing an email with DKIM using the mail-auth crate.
+//! Example of signing an email with DKIM (rsa-sha256 via mini-mail-auth).
 
 use micromail::{format_dkim_dns_record, generate_rsa_key_pem, Config, Error, Mail, Mailer};
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -8,8 +8,7 @@ fn main() -> Result<(), Error> {
 
     println!("Generated RSA private key (PEM format) for DKIM signing.");
 
-    // mail-auth 0.7.5's RsaKey no longer derefs to rsa::RsaPrivateKey, so
-    // derive the DNS-record public key from the PEM via the rsa crate.
+    // The DNS record publishes the public half of the key.
     let rsa_private = rsa::RsaPrivateKey::from_pkcs1_pem(&private_key_pem)
         .map_err(|e| Error::SigningError(format!("Failed to parse PEM: {e}")))?;
     let rsa_public_key = rsa::RsaPublicKey::from(&rsa_private);
@@ -40,16 +39,16 @@ fn main() -> Result<(), Error> {
         .from(format!("sender@{}", dns_domain_str))
         .to("recipient@example.net")
         .subject("DKIM Signed Email Example (micromail)")
-        .body("This email is a test of DKIM signing (currently no-op)."); // Updated body
+        .body("This email is a test of DKIM signing.");
 
     match mailer.send_sync(mail) {
         Ok(_) => {
             println!("Email sending process simulated successfully in test mode!");
-            println!("\nMailer Log (DKIM signature should NOT be present):"); // Updated
+            println!("\nMailer Log (the message carries a DKIM-Signature):");
             for log_entry in mailer.get_log() {
                 println!("{}", log_entry);
                 if log_entry.contains("DKIM-Signature:") {
-                    println!("^^^ DKIM Signature Header found in log (UNEXPECTED) ^^^");
+                    println!("^^^ the DKIM-Signature header ^^^");
                 }
             }
         }

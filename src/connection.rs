@@ -1,28 +1,15 @@
-//! Connection handling for SMTP servers
+//! Connections to SMTP servers: TCP with timeouts, and the STARTTLS upgrade.
 
 use std::{
-    net::{SocketAddr, TcpStream},
-    sync::Arc,
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     time::Duration,
 };
 
 #[cfg(feature = "tls")]
 use rustls::{ClientConnection, StreamOwned};
 
-#[cfg(feature = "tls")]
-use crate::tls::create_insecure_tls_config;
-use crate::{
-    config::Config, // Added for test_mode
-    dns::{lookup_host, MxRecord},
-    error::Error,
-    io::{self, MockStream}, // Added MockStream
-};
+use crate::{config::Config, error::Error, io::MockStream};
 
-/// STARTTLS feature availability
-#[derive(Default, Debug)]
-pub struct StartTlsAvailable(pub bool);
-
-// Define StreamWrapper here as it's closely tied to connection types
 /// Wraps different types of streams (real, mock, TLS)
 #[derive(Debug)]
 pub enum StreamWrapper {
@@ -35,12 +22,12 @@ pub enum StreamWrapper {
 }
 
 /// Represents an active connection to an SMTP server (real or mocked)
-#[derive(Debug)] // Added derive Debug
+#[derive(Debug)]
 pub struct Connected {
     /// The underlying stream, which can be real (insecure/secure) or mocked
-    pub stream: StreamWrapper, // Made public for io.rs access
+    pub stream: StreamWrapper,
     /// The socket address of the remote server (nominal in test_mode)
-    pub address: SocketAddr, // Made public
+    pub address: SocketAddr,
 }
 
 impl Connected {
@@ -58,184 +45,145 @@ impl Connected {
     pub fn addr(&self) -> SocketAddr {
         self.address
     }
+
+    /// How long a read may block from now on (the socket under the TLS stream, too).
+    pub fn set_read_timeout(&self, timeout: Duration) {
+        match &self.stream {
+            StreamWrapper::Insecure(tcp) => {
+                let _ = tcp.set_read_timeout(Some(timeout));
+                let _ = tcp.set_write_timeout(Some(timeout));
+            }
+            #[cfg(feature = "tls")]
+            StreamWrapper::Secure(tls) => {
+                let _ = tls.sock.set_read_timeout(Some(timeout));
+                let _ = tls.sock.set_write_timeout(Some(timeout));
+            }
+            StreamWrapper::Mock(_) => {}
+        }
+    }
 }
 
-/// Tries to connect to MX servers on various ports
-pub fn try_start_connection(
-    mxr: &[MxRecord],
-    ports: &[u16],
-    config: &Config, // Changed timeout to config
+/// The mock connection of test mode.
+pub fn mock_connection(log: &mut Vec<String>) -> Connected {
+    log.push("TEST MODE: Using mock connection to localhost.testmode".to_string());
+    Connected {
+        stream: StreamWrapper::Mock(MockStream::new()),
+        address: SocketAddr::from(([127, 0, 0, 1], 25)),
+    }
+}
+
+/// The socket addresses of `host:port`: an IP literal (also `[...]`) as is, `localhost` as
+/// 127.0.0.1, any other name through the system resolver, else through microdns. IPv4 first:
+/// a home connection's IPv6 address rarely has the reverse DNS mail servers check.
+pub fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![SocketAddr::from(([127, 0, 0, 1], port))];
+    }
+    let mut addresses: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
+        Ok(found) => found.collect(),
+        Err(_) => Vec::new(),
+    };
+    if addresses.is_empty() {
+        if let Ok(ips) = microdns::lookup_ip_addresses(host) {
+            addresses = ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect();
+        }
+    }
+    addresses.sort_by_key(|a| !a.is_ipv4());
+    addresses.dedup();
+    addresses
+}
+
+/// A TCP connection to the first of `addresses` that answers within `config.timeout`; reads
+/// and writes then time out after `config.command_timeout`.
+pub fn connect(
+    addresses: &[SocketAddr],
+    config: &Config,
     log: &mut Vec<String>,
 ) -> Option<Connected> {
-    if config.test_mode {
-        log.push("TEST MODE: Using mock connection to localhost.testmode".to_string());
-        let mock_stream = MockStream::new();
-        // The address here is nominal for test mode.
-        let dummy_addr: SocketAddr = "127.0.0.1:25".parse().unwrap();
-        return Some(Connected {
-            stream: StreamWrapper::Mock(mock_stream),
-            address: dummy_addr,
-        });
-    }
-
-    // Real connection logic (non-test mode)
-    for current_mx_record in mxr.iter() {
-        let ip_address = match lookup_host(&current_mx_record.server) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        for port_num in ports.iter() {
-            let socket_addr_str = format!("{}:{}", ip_address, port_num);
-            let socket_addr = match socket_addr_str.parse::<SocketAddr>() {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-
-            match start_insecure_connection_internal(&socket_addr, config.timeout) {
-                Ok(tcp_stream) => {
-                    return Some(Connected {
-                        stream: StreamWrapper::Insecure(tcp_stream),
-                        address: socket_addr,
-                    })
-                }
-                Err(e) => {
-                    log.push(format!(
-                        "Could not connect to {} (IP {}) port {}: {}",
-                        current_mx_record.server, ip_address, port_num, e
-                    ));
-                }
-            }
-        }
-    }
-    None // If no connection succeeded
-}
-
-/// Starts an insecure connection from an IP:Port address
-pub fn start_insecure_connection_internal(
-    addr: &SocketAddr,
-    timeout: Duration,
-) -> Result<TcpStream, Error> {
-    let tcp = TcpStream::connect_timeout(addr, timeout).map_err(|_e| Error::ConnectionFailed)?;
-
-    tcp.set_nonblocking(false) // For simplicity, keeping blocking for real streams after connect
-        .map_err(Error::IoError)?;
-
-    Ok(tcp)
-}
-
-/// Send EHLO message and check TLS support
-pub fn send_ehlo(
-    connection: &mut Connected,
-    source_domain: &str,
-    log: &mut Vec<String>,
-    is_reconnect: bool,
-) -> Result<StartTlsAvailable, Error> {
-    if !is_reconnect {
-        // wait for "220 HELO"
-        let response = io::secure_read_logged(connection, log)?;
-
-        if !response.is_http_ok() {
-            return Err(Error::SmtpError {
-                code: response.code,
-                message: format!("Server did not send welcome message: {}", response.message),
-            });
-        }
-    }
-
-    // Try EHLO first, then fallback to HELO
-    let msgs = &["EHLO", "HELO"];
-    for ty in msgs.iter() {
-        let helo = format!("{ty} {source_domain}\r\n");
-        log.push(helo.trim_end().to_string());
-        if io::secure_send(connection, &helo).is_err() {
-            continue;
-        }
-
-        match io::secure_read_all_logged(connection, log) {
-            Ok(messages) => {
-                let has_starttls = messages.iter().any(|s| s.is_starttls());
-                return Ok(StartTlsAvailable(has_starttls));
-            }
-            Err(_) => continue,
-        }
-    }
-
-    Ok(StartTlsAvailable(false))
-}
-
-/// Upgrades connection to TLS if available
-pub fn establish_tls(
-    mut connection: Connected,
-    log: &mut Vec<String>,
-) -> Result<(Connected, bool), Error> {
-    if connection.is_secure() {
-        // checks mock_stream.tls_active too
-        return Ok((connection, false)); // Already secure (or simulated secure)
-    }
-
-    // Send STARTTLS command
-    log.push("STARTTLS".to_string());
-    io::secure_send(&mut connection, "STARTTLS\r\n")?;
-    let response = io::secure_read_logged(&mut connection, log)?; // Server should respond with 220
-
-    if !response.is_http_ok() || response.code != 220 {
-        return Err(Error::SmtpError {
-            code: response.code,
-            message: format!(
-                "STARTTLS command failed or got unexpected response: {}",
-                response.message
-            ),
-        });
-    }
-
-    // Update stream based on its current type
-    let current_address = connection.address;
-    let new_stream_wrapper = match connection.stream {
-        #[cfg(not(feature = "tls"))]
-        StreamWrapper::Insecure(tcp_stream) => {
-            // Built without the `tls` feature: no upgrade possible. Keep the
-            // insecure stream; the caller's `use_tls` wish cannot be honored.
-            StreamWrapper::Insecure(tcp_stream)
-        }
-        #[cfg(feature = "tls")]
-        StreamWrapper::Insecure(tcp_stream) => {
-            // Real TLS handshake
-            let tls_config = create_insecure_tls_config();
-            let server_name_str = lookup_host(&current_address.ip().to_string())
-                .unwrap_or_else(|| current_address.ip().to_string());
-
-            // Attempt to parse as ServerName, fallback or handle error if it's not a valid DNS name (e.g. IP)
-            let server_name =
-                match rustls::pki_types::ServerName::try_from(server_name_str.as_str()) {
-                    Ok(name) => name.to_owned(),
-                    Err(_) => {
-                        return Err(Error::TlsError("Invalid server name for TLS".to_string()))
-                    }
+    for address in addresses {
+        match TcpStream::connect_timeout(address, config.timeout) {
+            Ok(tcp) => {
+                log.push(format!("Connected to {address}"));
+                let connected = Connected {
+                    stream: StreamWrapper::Insecure(tcp),
+                    address: *address,
                 };
-
-            match rustls::ClientConnection::new(Arc::new(tls_config), server_name) {
-                Ok(tls_client_conn) => StreamWrapper::Secure(Box::new(rustls::StreamOwned::new(
-                    tls_client_conn,
-                    tcp_stream,
-                ))),
-                Err(e) => return Err(Error::TlsError(e.to_string())),
+                connected.set_read_timeout(config.command_timeout);
+                return Some(connected);
             }
+            Err(e) => log.push(format!("Could not connect to {address}: {e}")),
         }
+    }
+    None
+}
+
+/// Whether this build can upgrade a real connection with STARTTLS.
+pub fn tls_available(config: &Config) -> bool {
+    #[cfg(feature = "tls")]
+    {
+        crate::tls::client_config(config).is_some()
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+/// The TLS handshake after the server's `220` to `STARTTLS`. The certificate is verified for
+/// `server_name` (the MX or relay host name the client connected to, also sent as SNI). The
+/// mock only flips its TLS flag.
+pub fn upgrade_tls(
+    connection: Connected,
+    server_name: &str,
+    config: &Config,
+) -> Result<Connected, Error> {
+    let Connected { stream, address } = connection;
+    let stream = match stream {
         StreamWrapper::Mock(mut mock) => {
-            // Simulate TLS activation for mock stream
             mock.tls_active = true;
-            // The mock stream's process_command should handle EHLO after this "STARTTLS"
-            // to know that TLS is now "active".
             StreamWrapper::Mock(mock)
         }
         #[cfg(feature = "tls")]
-        StreamWrapper::Secure(_) => {
-            // Should not happen if initial is_secure() check is correct
-            return Ok((connection, false));
+        StreamWrapper::Secure(tls) => StreamWrapper::Secure(tls),
+        #[cfg(feature = "tls")]
+        StreamWrapper::Insecure(tcp) => {
+            let tls_config = crate::tls::client_config(config).ok_or_else(|| {
+                Error::TlsError("no TLS client configuration (no crypto provider)".to_string())
+            })?;
+            let host = server_name
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_string();
+            let name = rustls::pki_types::ServerName::try_from(host)
+                .map_err(|e| Error::TlsError(format!("{server_name}: {e}")))?;
+            let session = ClientConnection::new(tls_config, name)
+                .map_err(|e| Error::TlsError(e.to_string()))?;
+            let mut tls = StreamOwned::new(session, tcp);
+            // Handshake now: a failure is a TLS error, not an I/O error of the next command.
+            while tls.conn.is_handshaking() {
+                tls.conn
+                    .complete_io(&mut tls.sock)
+                    .map_err(|e| Error::TlsError(e.to_string()))?;
+            }
+            StreamWrapper::Secure(Box::new(tls))
+        }
+        #[cfg(not(feature = "tls"))]
+        StreamWrapper::Insecure(_) => {
+            let _ = (server_name, config);
+            return Err(Error::TlsError(
+                "this build has no TLS (the `tls` feature is off)".to_string(),
+            ));
         }
     };
-
-    connection.stream = new_stream_wrapper;
-    Ok((connection, true)) // Indicate that TLS was established (or simulated)
+    Ok(Connected { stream, address })
 }

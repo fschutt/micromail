@@ -47,7 +47,7 @@ pub enum Error {
     #[error("authentication error (code: {code:?}): {message}")]
     AuthError { code: Option<u16>, message: String },
 
-    #[cfg(feature = "signing")]
+    #[cfg(feature = "dkim")]
     /// Signing error.
     #[error("signing error: {0}")]
     SigningError(String),

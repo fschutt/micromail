@@ -1,29 +1,16 @@
 //! Mail creation, signing, and sending
 use std::collections::HashMap;
-use std::sync::Arc;
-// Cow is only needed for DkimSelector/Domain construction if they were used.
-// #[cfg(feature="signing")]
-// use std::borrow::Cow;
 
 use crate::{
     config::Config,
-    connection::{self, Connected},
-    dns::{self},
     error::Error,
-    io::{self},
+    message,
+    smtp::{self, RecipientOutcome, RecipientStatus},
     utils,
 };
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 
-// mail-auth 0.7.1 specific imports - Commented out due to persistent resolution issues
-// #[cfg(feature = "signing")]
-// use mail_auth::{
-//     HeaderName,
-//     Message,
-//     dkim::{Canonicalization, DkimSigner, Domain as DkimDomain, Selector as DkimSelector},
-// };
-
+/// A simple mail: one recipient, one body. For Cc, Bcc, HTML and attachments build the message
+/// with [`crate::MessageBuilder`] and send it with [`Mailer::send_raw`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct Mail {
@@ -83,61 +70,59 @@ impl Mail {
         self
     }
 
+    /// The message: From, To, Subject (RFC 2047 when not ASCII), Date, Message-ID,
+    /// `MIME-Version: 1.0`, Content-Type, the extra headers, a blank line, the body. Every line
+    /// ends in CRLF. A `text/*` body that is not plain short-lined ASCII is sent
+    /// quoted-printable; a `multipart/*` body is the caller's MIME and goes as it is.
     pub fn format(&self, config: &Config) -> String {
-        let mut headers_str = String::new();
-        headers_str.push_str(&format!("From: {}\r\n", self.from));
-        headers_str.push_str(&format!("To: {}\r\n", self.to));
-        headers_str.push_str(&format!("Subject: {}\r\n", self.subject));
-        headers_str.push_str(&format!("Date: {}\r\n", utils::format_date()));
-        let mut msg_id_val = utils::generate_message_id(&config.domain);
-        if let Some(id) = &self.message_id {
-            msg_id_val = id.clone();
+        let mut out = String::new();
+        out.push_str(&message::address_list_field(
+            "From",
+            std::slice::from_ref(&self.from),
+        ));
+        out.push_str(&message::address_list_field(
+            "To",
+            std::slice::from_ref(&self.to),
+        ));
+        out.push_str(&message::unstructured_field("Subject", &self.subject));
+        out.push_str(&format!("Date: {}\r\n", utils::format_date()));
+        let message_id = match &self.message_id {
+            Some(id) if !id.trim().is_empty() => message::angle(id),
+            _ => utils::generate_message_id(&config.domain),
+        };
+        out.push_str(&format!("Message-ID: {message_id}\r\n"));
+        let has = |name: &str| self.headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+        if !has("MIME-Version") {
+            out.push_str("MIME-Version: 1.0\r\n");
         }
-        if !msg_id_val.starts_with('<') {
-            msg_id_val.insert(0, '<');
+        let content_type = self
+            .content_type
+            .replace(|c: char| c == '\r' || c == '\n', " ");
+        let is_multipart = content_type
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/");
+        let body = message::normalize_newlines(&self.body);
+        let body = if is_multipart
+            || has("Content-Transfer-Encoding")
+            || !message::needs_encoding(&body)
+        {
+            out.push_str(&format!("Content-Type: {content_type}\r\n"));
+            body
+        } else {
+            out.push_str(&format!(
+                "Content-Type: {content_type}\r\nContent-Transfer-Encoding: quoted-printable\r\n"
+            ));
+            message::quoted_printable(&body)
+        };
+        let mut extra: Vec<(&String, &String)> = self.headers.iter().collect();
+        extra.sort();
+        for (name, value) in extra {
+            out.push_str(&message::unstructured_field(name, value));
         }
-        if !msg_id_val.ends_with('>') {
-            msg_id_val.push('>');
-        }
-        headers_str.push_str(&format!("Message-ID: {}\r\n", msg_id_val));
-        headers_str.push_str(&format!("Content-Type: {}\r\n", self.content_type));
-        for (name, value) in &self.headers {
-            headers_str.push_str(&format!("{}: {}\r\n", name, value));
-        }
-        headers_str.push_str("\r\n");
-        headers_str.push_str(&utils::ensure_crlf(&self.body));
-        headers_str
-    }
-
-    #[cfg(feature = "signing")]
-    pub fn sign_with_dkim(&mut self, _config: &Config) -> Result<(), Error> {
-        // DKIM signing logic using mail-auth 0.7.1 commented out due to API resolution issues.
-        Ok(())
-    }
-    #[cfg(not(feature = "signing"))]
-    pub fn sign_with_dkim(&mut self, _config: &Config) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "signing")]
-pub struct Signer {
-    #[allow(dead_code)]
-    dkim_config: Arc<crate::config::DkimConfig>,
-}
-#[cfg(feature = "signing")]
-impl Signer {
-    pub fn new(dkim_config: Arc<crate::config::DkimConfig>) -> Self {
-        Self { dkim_config }
-    }
-    #[allow(unused_variables)]
-    pub fn sign(
-        &self,
-        mail: &mut Mail,
-        config_context: &Config,
-        domain_context: &str,
-    ) -> Result<(), Error> {
-        Ok(())
+        out.push_str("\r\n");
+        out.push_str(&body);
+        out
     }
 }
 
@@ -145,6 +130,7 @@ pub struct Mailer {
     config: Config,
     log: Vec<String>,
 }
+
 impl Mailer {
     pub fn new(config: Config) -> Self {
         Self {
@@ -152,177 +138,96 @@ impl Mailer {
             log: Vec::new(),
         }
     }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    /// The last send's conversation: commands, replies, connection attempts. Never a password
+    /// and, outside test mode, never the message content.
     pub fn get_log(&self) -> &[String] {
         &self.log
     }
     pub fn clear_log(&mut self) {
         self.log.clear();
     }
-    pub fn send_sync(&mut self, mut mail: Mail) -> Result<(), Error> {
+
+    /// Formats `mail` ([`Mail::format`]), signs it when a DKIM key is configured, and sends it.
+    /// `Ok` when the server accepted it.
+    pub fn send_sync(&mut self, mail: Mail) -> Result<(), Error> {
         self.clear_log();
-        #[cfg(feature = "signing")]
-        if self.config.dkim_config.is_some() {
-            mail.sign_with_dkim(&self.config)?;
-        }
-        let domain_to = self.extract_domain(&mail.to)?;
-        let mx_records = dns::get_mx_records(&domain_to, &self.config);
-        if mx_records.is_empty() {
-            return Err(Error::NoMxRecords);
-        }
-        dns::log_mx_records(&mx_records, &mut self.log);
-        let mut connection = connection::try_start_connection(
-            &mx_records,
-            &self.config.ports,
-            &self.config,
-            &mut self.log,
-        )
-        .ok_or(Error::ConnectionFailed)?;
-        let starttls_available =
-            connection::send_ehlo(&mut connection, &self.config.domain, &mut self.log, false)?.0;
-        if self.config.use_tls && starttls_available {
-            let (new_connection, reconnected) =
-                connection::establish_tls(connection, &mut self.log)?;
-            connection = new_connection;
-            if reconnected {
-                connection::send_ehlo(&mut connection, &self.config.domain, &mut self.log, true)?;
-            }
-        }
-        let auth_clone = self.config.auth.clone();
-        if let Some(auth_config) = auth_clone {
-            self.authenticate(
-                &mut connection,
-                &auth_config.username,
-                &auth_config.password,
-            )?;
-        }
-        let formatted_mail_for_sending = mail.format(&self.config);
-        #[cfg(feature = "signing")]
+        let formatted = mail.format(&self.config);
+        let message = self.sign(formatted.as_bytes())?;
+        #[cfg(feature = "dkim")]
         if self.config.test_mode && self.config.dkim_config.is_some() {
             self.log.push(format!(
                 "BEGIN_SIGNED_MAIL_FOR_TEST_MODE\r\n{}\r\nEND_SIGNED_MAIL_FOR_TEST_MODE",
-                formatted_mail_for_sending
+                String::from_utf8_lossy(&message)
             ));
         }
-        self.process_mail(
-            &mut connection,
-            &mail.from,
-            &mail.to,
-            &formatted_mail_for_sending,
-        )?;
-        Ok(())
+        let to = vec![mail.to.clone()];
+        let outcomes = self.send_raw_keep_log(&mail.from, &to, &message);
+        first_failure(outcomes)
     }
+
+    /// Sends a finished message (headers and body, e.g. [`crate::MessageBuilder::build`]) from
+    /// `from` to every address in `recipients` (To, Cc and Bcc: the envelope, not the headers).
+    /// One outcome per distinct recipient. The message is sent as given: sign it first
+    /// ([`Mailer::sign`]) if it should carry a DKIM signature.
+    pub fn send_raw(
+        &mut self,
+        from: &str,
+        recipients: &[String],
+        message: &[u8],
+    ) -> Vec<RecipientOutcome> {
+        self.clear_log();
+        self.send_raw_keep_log(from, recipients, message)
+    }
+
+    fn send_raw_keep_log(
+        &mut self,
+        from: &str,
+        recipients: &[String],
+        message: &[u8],
+    ) -> Vec<RecipientOutcome> {
+        smtp::deliver(&self.config, from, recipients, message, &mut self.log)
+    }
+
+    /// `message` with a DKIM signature when the config has a key; as it is otherwise.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        #[cfg(feature = "dkim")]
+        if let Some(dkim) = &self.config.dkim_config {
+            return crate::dkim::sign_message(message, dkim);
+        }
+        Ok(message::normalize_crlf(message))
+    }
+
     pub fn extract_domain(&self, email: &str) -> Result<String, Error> {
-        email
-            .split('@')
-            .nth(1)
-            .map(String::from)
+        message::address_spec(email)
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.to_string())
+            .filter(|domain| !domain.is_empty())
             .ok_or_else(|| Error::InvalidMailContent(format!("Invalid email address: {}", email)))
     }
-    fn authenticate(
-        &mut self,
-        connection: &mut Connected,
-        username: &str,
-        password: &str,
-    ) -> Result<(), Error> {
-        self.log.push("AUTH LOGIN".to_string());
-        io::secure_send(connection, "AUTH LOGIN\r\n")?;
-        io::secure_read_logged(connection, &mut self.log)?;
-        let username_b64 = BASE64_STANDARD.encode(username);
-        self.log.push(username_b64.clone());
-        io::secure_send(connection, &format!("{}\r\n", username_b64))?;
-        io::secure_read_logged(connection, &mut self.log)?;
-        let password_b64 = BASE64_STANDARD.encode(password);
-        // The credential never enters the log on a REAL connection; test
-        // mode (the mock server) records the full exchange.
-        if self.config.test_mode {
-            self.log.push(password_b64.clone());
-        } else {
-            self.log.push("<credential redacted>".to_string());
-        }
-        io::secure_send(connection, &format!("{}\r\n", password_b64))?;
-        let response = io::secure_read_logged(connection, &mut self.log)?;
-        if !response.is_http_ok() {
-            return Err(Error::AuthError {
-                code: Some(response.code),
-                message: response.message,
-            });
-        }
-        Ok(())
-    }
-    fn process_mail(
-        &mut self,
-        connection: &mut Connected,
-        from: &str,
-        to: &str,
-        mail_content: &str,
-    ) -> Result<(), Error> {
-        let result = self.process_mail_internal(connection, from, to, mail_content);
-        let _ = io::secure_send(connection, "QUIT\r\n");
-        self.log.push("QUIT".to_string());
-        // Best-effort: record the server's goodbye (221 Bye). Real servers
-        // may already have dropped the connection — that is not an error.
-        let _ = io::secure_read_logged(connection, &mut self.log);
-        result
-    }
-    fn process_mail_internal(
-        &mut self,
-        connection: &mut Connected,
-        from: &str,
-        to: &str,
-        mail_content: &str,
-    ) -> Result<(), Error> {
-        let msg_from = format!("MAIL FROM:<{}>\r\n", from);
-        self.log.push(utils::sanitize_string_lite(&msg_from));
-        io::secure_send(connection, &msg_from)?;
-        let resp_from = io::secure_read_logged(connection, &mut self.log)?;
-        if !resp_from.is_http_ok() {
-            return Err(Error::SmtpError {
-                code: resp_from.code,
-                message: format!("MAIL FROM failed: {}", resp_from.message),
-            });
-        }
-        let msg_rcpt = format!("RCPT TO:<{}>\r\n", to);
-        self.log.push(utils::sanitize_string_lite(&msg_rcpt));
-        io::secure_send(connection, &msg_rcpt)?;
-        let resp_rcpt = io::secure_read_logged(connection, &mut self.log)?;
-        if !resp_rcpt.is_http_ok() {
-            return Err(Error::SmtpError {
-                code: resp_rcpt.code,
-                message: format!("RCPT TO failed: {}", resp_rcpt.message),
-            });
-        }
-        self.log.push("DATA".to_string());
-        io::secure_send(connection, "DATA\r\n")?;
-        let resp_data_cmd = io::secure_read_logged(connection, &mut self.log)?;
-        if resp_data_cmd.code != 354 {
-            return Err(Error::SmtpError {
-                code: resp_data_cmd.code,
-                message: format!("DATA command failed: {}", resp_data_cmd.message),
-            });
-        }
-        #[cfg(feature = "signing")]
-        let already_logged_signed_mail = self.config.test_mode
-            && self.config.dkim_config.is_some()
-            && self
-                .log
-                .last()
-                .is_some_and(|l| l.starts_with("BEGIN_SIGNED_MAIL_FOR_TEST_MODE"));
-        #[cfg(not(feature = "signing"))]
-        let already_logged_signed_mail = false;
-        if !already_logged_signed_mail {
-            for l in mail_content.lines() {
-                self.log.push(utils::sanitize_string_lite(l));
+}
+
+/// `Ok` when every recipient was accepted, else the first failure as an [`Error`].
+fn first_failure(outcomes: Vec<RecipientOutcome>) -> Result<(), Error> {
+    for outcome in outcomes {
+        match outcome.status {
+            RecipientStatus::Accepted { .. } => {}
+            RecipientStatus::Rejected { reply, .. }
+            | RecipientStatus::Deferred {
+                reply: Some(reply), ..
+            } => {
+                return Err(Error::SmtpError {
+                    code: reply.code,
+                    message: format!("{}: {}", outcome.address, reply.text),
+                })
             }
+            RecipientStatus::Deferred {
+                reply: None,
+                reason,
+            } => return Err(Error::Other(reason)),
         }
-        io::secure_send(connection, mail_content)?;
-        io::secure_send(connection, "\r\n.\r\n")?;
-        let resp_mail_sent = io::secure_read_logged(connection, &mut self.log)?;
-        if !resp_mail_sent.is_http_ok() {
-            return Err(Error::SmtpError {
-                code: resp_mail_sent.code,
-                message: format!("Mail content sending failed: {}", resp_mail_sent.message),
-            });
-        }
-        Ok(())
     }
+    Ok(())
 }

@@ -1,9 +1,6 @@
 //! I/O utilities for SMTP communication
 
-use std::{
-    io::{Read, Write},
-    time::Duration,
-};
+use std::io::{Read, Write};
 
 use crate::connection::{Connected, StreamWrapper}; // Will define StreamWrapper here or in connection.rs
 use crate::error::Error;
@@ -239,26 +236,17 @@ impl HttpStatusMessage {
     /// Example: "200 OK" => { code: 200, message: "OK" }
     pub fn from_str(s: &str) -> Option<Self> {
         let s = s.trim();
-        if s.len() < 4 {
+        // A bare code ("250") is a reply too.
+        if s.len() < 3 || !s.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
             return None;
         }
 
-        let code = s.chars().take(3).collect::<String>().parse::<u16>().ok()?;
+        let code = s[..3].parse::<u16>().ok()?;
 
         Some(HttpStatusMessage {
             code,
             message: s.chars().skip(4).collect::<String>(),
         })
-    }
-
-    /// Check if the status code indicates success (2xx-3xx)
-    pub fn is_http_ok(&self) -> bool {
-        self.code < 354 && self.code >= 200
-    }
-
-    /// Check if the status message indicates STARTTLS support
-    pub fn is_starttls(&self) -> bool {
-        self.is_http_ok() && self.message.to_uppercase().contains("STARTTLS")
     }
 }
 
@@ -274,7 +262,18 @@ pub fn secure_send(connection_wrapper: &mut Connected, m: &str) -> Result<(), Er
     .map_err(Error::IoError)
 }
 
-/// Read a single line from the connection
+/// Send raw bytes over the connection (the message after `DATA`).
+pub fn secure_send_bytes(connection_wrapper: &mut Connected, bytes: &[u8]) -> Result<(), Error> {
+    let stream_wrapper = &mut connection_wrapper.stream;
+    match stream_wrapper {
+        StreamWrapper::Insecure(ref mut stream) => stream.write_all(bytes),
+        #[cfg(feature = "tls")]
+        StreamWrapper::Secure(ref mut stream_owned) => stream_owned.write_all(bytes),
+        StreamWrapper::Mock(ref mut mock_stream) => mock_stream.write_all(bytes),
+    }
+    .map_err(Error::IoError)
+}
+
 /// Read one full SMTP reply, logging EVERY raw line (`RESPONSE: 250-...`) —
 /// the faithful conversation record the mailer's log promises.
 pub fn secure_read_logged(
@@ -326,7 +325,7 @@ fn smtp_reply_is_complete(bytes: &[u8]) -> bool {
     }
     text.lines().last().is_some_and(|line| {
         let b = line.as_bytes();
-        b.len() >= 4 && b[..3].iter().all(u8::is_ascii_digit) && b[3] == b' '
+        b.len() >= 3 && b[..3].iter().all(u8::is_ascii_digit) && (b.len() == 3 || b[3] == b' ')
     })
 }
 
@@ -338,24 +337,12 @@ fn secure_read_internal(connection_wrapper: &mut Connected) -> Result<String, Er
 
     loop {
         let len = match stream_wrapper {
-            StreamWrapper::Insecure(ref mut stream) => {
-                // Changed Real to Insecure
-                // Assuming TcpStream is still used directly for insecure real connections
-                // Timeout logic might need to be associated with StreamWrapper or handled by caller
-                // For simplicity, let's assume timeout is handled if this path is taken by non-mock.
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .map_err(Error::IoError)?;
-                stream.read(&mut buff)
-            }
+            // The read timeout is the socket's (`Connected::set_read_timeout`; connect sets the
+            // command timeout, the end of DATA a longer one). Under TLS it is the timeout of
+            // the TCP socket the rustls stream owns.
+            StreamWrapper::Insecure(ref mut stream) => stream.read(&mut buff),
             #[cfg(feature = "tls")]
-            StreamWrapper::Secure(ref mut stream_owned) => {
-                // rustls::StreamOwned does not have set_read_timeout directly.
-                // Timeout needs to be handled by the underlying TcpStream before TLS handshake,
-                // or by higher-level logic (e.g., select with timeout).
-                // For mock, this is not an issue. For real, this implies timeout config on TcpStream.
-                stream_owned.read(&mut buff)
-            }
+            StreamWrapper::Secure(ref mut stream_owned) => stream_owned.read(&mut buff),
             StreamWrapper::Mock(ref mut mock_stream) => mock_stream.read(&mut buff),
         }
         .map_err(|e| {
@@ -394,7 +381,9 @@ fn secure_read_internal(connection_wrapper: &mut Connected) -> Result<String, Er
         }
     }
 
-    String::from_utf8(collect)
-        .map_err(|_| Error::Other("Server response was not valid UTF-8".to_string()))
-    // Changed SmtpError to Other
+    if collect.is_empty() {
+        return Err(Error::Other("the server closed the connection".to_string()));
+    }
+    // A reply text is not always UTF-8 (a Latin-1 rejection notice): keep it readable.
+    Ok(String::from_utf8_lossy(&collect).into_owned())
 }

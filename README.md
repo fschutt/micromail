@@ -9,29 +9,57 @@ A minimal mail sending library that works on WASM Edge and natively.
 
 ## Features
 
-- Minimal dependencies
-- Works on WASM Edge and natively
-- Simple email sending API
+- Build RFC 5322 / MIME messages (`MessageBuilder`): text and HTML alternatives, attachments,
+  RFC 2047 headers, quoted-printable / base64 bodies, CRLF everywhere
+- Deliver straight to the recipients' mail exchangers (MX lookup, port 25) or through one relay
+  (`Config::relay`), one outcome per recipient: accepted, deferred (4xx, retry later) or
+  rejected (5xx)
+- STARTTLS with verified certificates (Mozilla roots, SNI = the MX or relay host name); a client
+  built without TLS never asks for it; `require_tls` for relays
+- RFC 5321 transparency: dot-stuffing and CRLF-only line ends on the wire
+- DKIM signing, rsa-sha256 relaxed/relaxed (`dkim` feature, via `mini-mail-auth`)
 - Optional async support with Tokio
-- DKIM signing with RSA-SHA256 (via `mail-auth` crate)
-- Language bindings for C, Python, and Node.js
 
 ## Installation
 
-Add this to your `Cargo.toml`:
-
 ```toml
 [dependencies]
-micromail = { version = "0.1.0", features = ["signing"] } # Enable "signing" feature for DKIM
+# Pure-Rust TLS and DKIM, no tokio:
+micromail = { version = "0.2", default-features = false, features = ["tls-rustcrypto", "dkim"] }
 ```
 
-Or, for all default features (which usually includes signing):
-```toml
-[dependencies]
-micromail = "0.1.0"
-```
+Features: `tls` (STARTTLS; bring a `rustls::ClientConfig` via `Config::tls_config` or an installed
+process-default provider), `tls-rustcrypto` (pure-Rust provider), `tls-aws-lc` (aws-lc-rs
+provider, default), `dkim`, `signing` (`dkim` + key generation), `tokio-runtime` (default),
+`serialize`, `c-api`.
 
 ## Usage
+
+### A message to several recipients
+
+```rust
+use micromail::{Config, Mailer, MessageBuilder, RecipientStatus};
+
+let built = MessageBuilder::new()
+    .from("Ada <ada@example.org>")
+    .to("ben@example.net")
+    .cc("Cy <cy@example.com>")
+    .subject("Grüße")
+    .text("Hi!")
+    .html("<p>Hi!</p>")
+    .attachment("notes.txt", "text/plain", b"step 1".to_vec())
+    .build();
+// Direct: each recipient domain's MX hosts, port 25. Or Config::new(..).relay("smtp.example.org", 587).
+let mut mailer = Mailer::new(Config::new("example.org"));
+let recipients = vec!["ben@example.net".to_string(), "cy@example.com".to_string()];
+for outcome in mailer.send_raw("ada@example.org", &recipients, &built.bytes) {
+    match outcome.status {
+        RecipientStatus::Accepted { server } => println!("{}: taken by {server}", outcome.address),
+        RecipientStatus::Deferred { reason, .. } => println!("{}: retry later ({reason})", outcome.address),
+        RecipientStatus::Rejected { reply, .. } => println!("{}: rejected ({reply})", outcome.address),
+    }
+}
+```
 
 ### Basic Usage
 
@@ -86,62 +114,20 @@ async fn main() -> Result<(), micromail::Error> {
 }
 ```
 
-### DKIM Signing (requires `signing` feature)
+### DKIM signing (`dkim` feature)
 
 ```rust
-use micromail::{Config, Mailer, Mail, generate_rsa_key_pem, format_dkim_dns_record, Error};
-// RsaKey from mail_auth is not directly needed for format_dkim_dns_record's public key derivation.
+use micromail::{sign_message, DkimConfig, MessageBuilder};
 
-fn main() -> Result<(), micromail::Error> {
-    // 1. Generate a new RSA key pair for DKIM signing
-    let private_key_pem = generate_rsa_key_pem()
-        .map_err(|e_str| micromail::Error::SigningError(e_str))?;
-    
-    // For format_dkim_dns_record, we need the PEM string.
-    // For Config::dkim_rsa_key, we also pass the PEM string, which it parses internally.
-    // We still need a MailAuthRsaKey for the first argument of format_dkim_dns_record,
-    // even if it's not used for public key derivation in the workaround.
-    // This is a bit awkward due to the workaround.
-    let temp_mail_auth_key = mail_auth::common::crypto::RsaKey::from_pkcs1_pem(&private_key_pem)
-        .map_err(|e| Error::SigningError(format!("Failed to parse PEM for MailAuthRsaKey: {}", e.to_string())))?;
-
-    let dns_selector = "mail";
-    let signing_domain = "example.com"; // The domain whose DNS records you're updating
-
-    // Call format_dkim_dns_record with the MailAuthRsaKey and the PEM string.
-    let dns_record = format_dkim_dns_record(&temp_mail_auth_key, &private_key_pem, dns_selector, signing_domain)
-        .map_err(|e_str| micromail::Error::SigningError(e_str))?;
-    println!("Add this TXT record to your DNS for domain '{}' and selector '{}':\n{}", signing_domain, dns_selector, dns_record);
-    
-    // 3. Create a configuration with DKIM signing
-    let config = Config::new(signing_domain.to_string()) // Your sending domain for EHLO
-        .dkim_rsa_key(&private_key_pem, dns_selector, signing_domain)? // selector, DKIM domain
-        .enable_test_mode(true);
-
-    // 4. Create a mailer
-    let mut mailer = Mailer::new(config);
-    
-    // 5. Create and send an email
-    let mail = Mail::new()
-        .from(format!("sender@{}", signing_domain))
-        .to("recipient@example.net")
-        .subject("Signed email from micromail")
-        .body("This is a DKIM signed test email using RSA-SHA256!");
-    
-    match mailer.send_sync(mail) {
-        Ok(_) => {
-            println!("Email sent successfully!");
-            println!("Log (in test mode, contains signed email):");
-            for entry in mailer.get_log() {
-                println!("{}", entry);
-            }
-        }
-        Err(e) => eprintln!("Failed to send email: {}", e),
-    }
-    
-    Ok(())
-}
+let pem = std::fs::read_to_string("dkim.pem")?; // PKCS#1 or PKCS#8
+let dkim = DkimConfig::from_pem(&pem, "mail", "example.org")?; // mail._domainkey.example.org
+let built = MessageBuilder::new().from("ada@example.org").to("ben@example.net").text("Hi").build();
+let signed = sign_message(&built.bytes, &dkim)?; // send exactly these bytes
 ```
+
+`Config::dkim_rsa_key(pem, selector, domain)` makes `Mailer::send_sync` sign every mail. With the
+`signing` feature, `generate_rsa_key_pem()` and `format_dkim_dns_record()` create a key and its
+DNS TXT record.
 
 ## Language Bindings
 

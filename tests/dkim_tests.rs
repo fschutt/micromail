@@ -1,81 +1,103 @@
 #![cfg(feature = "signing")]
 
-use micromail::{format_dkim_dns_record, generate_rsa_key_pem, Config, Error, Mail, Mailer};
+use micromail::{
+    format_dkim_dns_record, generate_rsa_key_pem, sign_message, Config, DkimConfig, Error, Mail,
+    Mailer,
+};
 
 fn generate_test_rsa_pem() -> String {
     generate_rsa_key_pem().expect("Failed to generate RSA PEM for testing")
 }
 
-#[test]
-#[ignore] // Ignoring due to SMTP simulation error: SmtpError { code: 250, message: "DATA command failed: OK" }
-fn test_dkim_signing_in_mailer_send_sync_no_signature_expected() {
-    // Name reflects no-op
-    let private_key_pem = generate_test_rsa_pem();
-    let test_selector = "testdkim".to_string();
-    let test_domain = "example.com".to_string();
+/// The DKIM-Signature field of a signed message, unfolded.
+fn signature_field(signed: &str) -> String {
+    let mut field = String::new();
+    for (i, line) in signed.split("\r\n").enumerate() {
+        if i == 0 {
+            assert!(line.starts_with("DKIM-Signature: "), "{signed}");
+            field.push_str(line);
+        } else if line.starts_with(' ') || line.starts_with('\t') {
+            field.push_str(line.trim_start());
+        } else {
+            break;
+        }
+    }
+    field
+}
 
-    let config = Config::new(test_domain.clone())
-        .dkim_rsa_key(&private_key_pem, &test_selector, &test_domain)
+#[test]
+fn a_mail_sent_with_a_dkim_key_carries_a_signature() {
+    let private_key_pem = generate_test_rsa_pem();
+    let config = Config::new("example.com")
+        .dkim_rsa_key(private_key_pem.as_str(), "testdkim", "example.com")
         .expect("Failed to set DKIM key in config")
         .enable_test_mode(true);
 
     let mut mailer = Mailer::new(config);
     let mail = Mail::new()
-        .from(format!("sender@{}", test_domain))
+        .from("sender@example.com")
         .to("recipient@anotherexample.com")
-        .subject("Test DKIM Auto-Sign Email - No Signature Expected") // Updated subject
-        .body("This email should NOT be DKIM signed."); // Updated body
+        .subject("Test DKIM Auto-Sign Email")
+        .body("This email is signed.");
 
     let result = mailer.send_sync(mail);
-    assert!(
-        result.is_ok(),
-        "Email sending (simulated) should succeed. Error: {:?}",
-        result.err()
-    );
     let log_content = mailer.get_log().join("\n");
     assert!(
-        !log_content.contains("DKIM-Signature:"),
-        "Log should NOT contain DKIM-Signature. Log: {}",
+        result.is_ok(),
+        "Email sending (simulated) should succeed. Error: {:?}\n{log_content}",
+        result.err()
+    );
+    assert!(
+        log_content.contains("DKIM-Signature: v=1; a=rsa-sha256; s=testdkim; d=example.com;"),
+        "the sent message must carry the signature. Log: {}",
         log_content
     );
 }
 
 #[test]
-fn test_manual_mail_sign_with_dkim_and_format_no_signature_expected() {
-    // Name reflects no-op
+fn a_signed_message_hashes_its_relaxed_body_and_names_its_key() {
     let private_key_pem = generate_test_rsa_pem();
-    let test_selector = "manualsign".to_string();
-    let test_domain = "mydomain.org".to_string();
-
-    let dkim_config_provider = Config::new(test_domain.clone())
-        .dkim_rsa_key(&private_key_pem, &test_selector, &test_domain)
-        .expect("Failed to set DKIM key for manual signing config");
-
-    let mut mail = Mail::new()
-        .from(format!("someone@{}", test_domain))
+    let dkim = DkimConfig::from_pem(&private_key_pem, "manualsign", "mydomain.org")
+        .expect("a fresh key parses");
+    let mail = Mail::new()
+        .from("someone@mydomain.org")
         .to("another@elsewhere.net")
-        .subject("Test Manual DKIM Signing - No Signature Expected") // Updated
-        .body("This email is manually signed with DKIM (no-op) before formatting.");
+        .subject("Test Manual DKIM Signing")
+        .body("This email is signed.");
+    let formatted = mail.format(&Config::new("mydomain.org"));
+    let signed = String::from_utf8(sign_message(formatted.as_bytes(), &dkim).unwrap()).unwrap();
+    let field = signature_field(&signed);
+    assert!(
+        field.starts_with(
+            "DKIM-Signature: v=1; a=rsa-sha256; s=manualsign; d=mydomain.org; c=relaxed/relaxed;"
+        ),
+        "{field}"
+    );
+    // sha256("This email is signed.\r\n"), base64: the relaxed body ends in one CRLF.
+    assert!(
+        field.contains("bh=ySVmxOs/JvuWBbObv+yICH5Nl+W2Nq5BmD7nKs4bSEY=;"),
+        "{field}"
+    );
+    assert!(field.contains("h=") && field.contains("b="), "{field}");
+    // The signed message is the original after the signature field.
+    assert!(signed.ends_with(&formatted), "{signed}");
+}
 
-    let sign_result = mail.sign_with_dkim(&dkim_config_provider); // Will be a no-op
+#[test]
+fn a_pkcs8_key_signs_like_a_pkcs1_key() {
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::EncodePrivateKey;
+    let pkcs1 = generate_test_rsa_pem();
+    let key = rsa::RsaPrivateKey::from_pkcs1_pem(&pkcs1).unwrap();
+    let pkcs8 = key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+    let dkim = DkimConfig::from_pem(&pkcs8, "s8", "example.org").expect("PKCS#8 parses");
+    let signed =
+        sign_message(b"From: a@example.org\r\nSubject: x\r\n\r\nHello\r\n", &dkim).expect("signs");
+    let field = signature_field(&String::from_utf8(signed).unwrap());
+    // sha256("Hello\r\n"), base64.
     assert!(
-        sign_result.is_ok(),
-        "Manual DKIM signing (no-op) should succeed. Error: {:?}",
-        sign_result.err()
-    );
-    let formatted_email = mail.format(&dkim_config_provider);
-    assert!(
-        !formatted_email.contains("DKIM-Signature:"),
-        "Formatted email should NOT contain DKIM-Signature. Email:\n{}",
-        formatted_email
-    );
-    assert!(
-        formatted_email.contains(&format!("From: someone@{}", test_domain)),
-        "From header missing."
-    );
-    assert!(
-        formatted_email.contains("Subject: Test Manual DKIM Signing - No Signature Expected"),
-        "Subject header missing."
+        field.contains("bh=Ba3gj8+xBPQLJTahTfzW6RbWQ/XPgESxkCi2B66PSQg=;"),
+        "{field}"
     );
 }
 
@@ -85,8 +107,6 @@ fn test_format_dkim_dns_record_output() {
     let dns_selector = "dnskey";
     let dns_domain = "mycompany.com";
 
-    // mail-auth 0.7.5's RsaKey no longer derefs to rsa::RsaPrivateKey, so
-    // derive the public key from the PEM through the rsa crate directly.
     use rsa::pkcs1::DecodeRsaPrivateKey;
     let rsa_private = rsa::RsaPrivateKey::from_pkcs1_pem(&private_key_pem)
         .expect("Failed to parse PEM into rsa::RsaPrivateKey for DNS record test");
@@ -111,7 +131,7 @@ fn test_format_dkim_dns_record_output() {
 fn test_dkim_config_error_on_invalid_key() {
     let invalid_pem_key =
         "-----BEGIN RSA PRIVATE KEY-----\nTHIS IS NOT A VALID KEY\n-----END RSA PRIVATE KEY-----";
-    let result = Config::new("example.com").dkim_rsa_key(invalid_pem_key, "selector", "domain"); // All &str, should be fine
+    let result = Config::new("example.com").dkim_rsa_key(invalid_pem_key, "selector", "domain");
 
     assert!(
         result.is_err(),
