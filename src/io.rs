@@ -37,6 +37,12 @@ pub struct MockStream {
     data_tail: Vec<u8>,
 }
 
+impl Default for MockStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MockStream {
     pub fn new() -> Self {
         let mut initial_responses = VecDeque::new();

@@ -233,15 +233,14 @@ fn attachment_entity(attachment: &Attachment) -> String {
     let mime = mime_type_or_default(&attachment.mime_type);
     let name = attachment.file_name.trim();
     let name = if name.is_empty() { "attachment" } else { name };
-    let (name_param, filename_param) =
-        if is_plain_ascii(name) && !name.contains(|c: char| c == '"' || c == '\\') {
-            (format!("\"{name}\""), format!("filename=\"{name}\""))
-        } else {
-            (
-                format!("\"{}\"", encoded_words(name).join(" ")),
-                format!("filename*=utf-8''{}", percent_encode(name)),
-            )
-        };
+    let (name_param, filename_param) = if is_plain_ascii(name) && !name.contains(['"', '\\']) {
+        (format!("\"{name}\""), format!("filename=\"{name}\""))
+    } else {
+        (
+            format!("\"{}\"", encoded_words(name).join(" ")),
+            format!("filename*=utf-8''{}", percent_encode(name)),
+        )
+    };
     format!(
         "Content-Type: {mime};\r\n name={name_param}\r\nContent-Disposition: attachment;\r\n \
          {filename_param}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
@@ -300,7 +299,7 @@ pub fn is_plain_ascii(text: &str) -> bool {
 
 /// CR and LF never reach a header field (no header injection): each becomes a space.
 fn one_line(text: &str) -> String {
-    text.replace(|c: char| c == '\r' || c == '\n', " ")
+    text.replace(['\r', '\n'], " ")
 }
 
 /// A field name: printable ASCII without `:` or space (RFC 5322 2.2).
@@ -582,7 +581,7 @@ pub fn needs_encoding(text: &str) -> bool {
     text.contains("=_")
         || text.split("\r\n").any(|line| {
             line.len() > 76
-                || line.ends_with(|c: char| c == ' ' || c == '\t')
+                || line.ends_with([' ', '\t'])
                 || !line
                     .chars()
                     .all(|c| c == ' ' || c == '\t' || c.is_ascii_graphic())

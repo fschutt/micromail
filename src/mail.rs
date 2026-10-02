@@ -95,9 +95,7 @@ impl Mail {
         if !has("MIME-Version") {
             out.push_str("MIME-Version: 1.0\r\n");
         }
-        let content_type = self
-            .content_type
-            .replace(|c: char| c == '\r' || c == '\n', " ");
+        let content_type = self.content_type.replace(['\r', '\n'], " ");
         let is_multipart = content_type
             .trim_start()
             .to_ascii_lowercase()
