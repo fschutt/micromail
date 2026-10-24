@@ -1,6 +1,6 @@
 [package]
 name = "micromail"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "A small SMTP client: MIME builder, DKIM signing, direct-to-MX or relay delivery with verified STARTTLS"
 repository = "https://github.com/fschutt/micromail"
@@ -17,7 +17,10 @@ autoexamples = false
 # installed process-default provider), so a pure-Rust consumer never builds
 # aws-lc-sys.
 rustls = { version = "0.23.27", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
-rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+# rustls-rustcrypto-azul: rustls-rustcrypto's unreleased master on crypto-bigint 0.7.6+, because the
+# released 0.0.2-alpha computes on crypto-bigint 0.5, which leaks timing (RUSTSEC-2026-0387). Same
+# library and API, so the code keeps calling it rustls_rustcrypto.
+rustls-rustcrypto = { package = "rustls-rustcrypto-azul", version = "0.1.0", optional = true }
 # The Mozilla roots STARTTLS verifies MX and relay certificates against.
 webpki-roots = { version = "1.0", optional = true }
 thiserror = "1.0"
