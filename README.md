@@ -133,7 +133,10 @@ DNS TXT record.
 
 (Ensure these examples are up-to-date with any API changes from the DKIM integration)
 
-### C (requires `c-api` feature)
+### C (the crate `micromail-ffi`)
+
+Build the libraries with `cargo build --release -p micromail-ffi`. The crate turns on the feature `c-api`.
+
 ```c
 #include <micromail.h> // Assuming this is the correct header name
 #include <stdio.h>

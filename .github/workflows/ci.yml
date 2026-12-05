@@ -46,6 +46,35 @@ jobs:
     - name: Clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # The C library is its own crate. A build that loses an export is red.
+  c-api:
+    name: C library (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build micromail-ffi
+      run: cargo build --release -p micromail-ffi
+    - name: Check the exports (Unix)
+      if: matrix.os != 'windows-latest'
+      shell: bash
+      run: |
+        ext=so; [ "${{ matrix.os }}" = macos-latest ] && ext=dylib
+        test -f target/release/libmicromail.a
+        # The shared library only: the nm of Apple cannot read the LLVM of the static library.
+        test -f "target/release/libmicromail.$ext"
+        nm -g "target/release/libmicromail.$ext" > exports.txt
+        grep -q micromail_config_new exports.txt
+        grep -q micromail_mailer_send exports.txt
+    - name: Check the library files (Windows)
+      if: matrix.os == 'windows-latest'
+      shell: bash
+      run: ls target/release/micromail.dll target/release/micromail.dll.lib target/release/micromail.lib
+
   # The "works on WASM Edge" claim: the crypto-free core must compile for
   # wasm (no tokio, no rustls — an Edge runtime brings its own transport).
   wasm:
