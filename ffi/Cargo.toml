@@ -1,0 +1,27 @@
+[package]
+name = "micromail-ffi"
+version = "0.0.0"
+edition = "2021"
+description = "The C API of micromail as a static and a shared library"
+repository = "https://github.com/fschutt/micromail"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The libraries are built here and not in micromail. Cargo builds every crate type that a
+# dependency lists, so the shared library of micromail was linked for every crate that depends on it.
+# The library keeps its name: libmicromail.so, .dylib, and micromail.dll on Windows.
+[lib]
+name = "micromail"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+micromail = { path = "..", default-features = false, features = ["c-api"] }
+
+# The features of micromail that a C library can use, under the same names.
+[features]
+default = ["tokio-runtime", "tls-aws-lc"]
+tokio-runtime = ["micromail/tokio-runtime"]
+tls-aws-lc = ["micromail/tls-aws-lc"]
+tls-rustcrypto = ["micromail/tls-rustcrypto"]
+dkim = ["micromail/dkim"]
+signing = ["micromail/signing"]

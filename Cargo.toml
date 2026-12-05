@@ -69,8 +69,13 @@ tokio-test = "0.4.3"
 criterion = "0.5.1"
 tempfile = "3.8.1"
 
+# An rlib only. Cargo builds every crate type that a dependency lists, so the shared library was linked
+# for every crate that depends on micromail. The C API is built by ffi/ (the crate micromail-ffi).
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
+
+[workspace]
+members = ["ffi"]
 
 [[bench]]
 name = "benchmarks"
