@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 - 2026-12-14
 
 ### Changed
 - The crate lists only the crate type `rlib`. It listed `cdylib` too, and cargo linked that shared library for every crate that depends on micromail.

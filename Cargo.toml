@@ -1,6 +1,6 @@
 [package]
 name = "micromail"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "A small SMTP client: MIME builder, DKIM signing, direct-to-MX or relay delivery with verified STARTTLS"
 repository = "https://github.com/fschutt/micromail"
